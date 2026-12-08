@@ -1,3 +1,4 @@
+import { SendFailureReason } from "../../types/payjoin";
 import { JSONRPCErrorCode, JSONRPCErrorException } from "json-rpc-2.0";
 import { addJsonRpcMethod } from "..";
 import logger from "../../lib/Log2File";
@@ -104,7 +105,7 @@ export async function send(params: IReqSend): Promise<IRespSend> {
           throw new JSONRPCErrorException(
             'bip21 has already expired',
             JSONRPCErrorCode.InvalidParams,
-            canRestartSend(current) ? { reason: 'expired-unfunded', sendId: current.id } : undefined,
+            canRestartSend(current) ? { reason: SendFailureReason.ExpiredUnfunded, sendId: current.id } : undefined,
           );
         }
 

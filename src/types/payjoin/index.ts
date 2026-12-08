@@ -41,6 +41,7 @@ export enum SendStatus {
 export enum SendFailureReason {
   InsufficientFunds = 'insufficient-funds',
   CyphernodeError = 'cyphernode-error',
+  ExpiredUnfunded = 'expired-unfunded',
 }
 
 export enum SendFailureStage {

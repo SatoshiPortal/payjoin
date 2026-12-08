@@ -1,3 +1,4 @@
+import { SendFailureReason } from '../../types/payjoin';
 import { send, validateBip21, registerSendApi } from './index';
 import { addJsonRpcMethod } from '..';
 import { parseBip21, createSender } from '../../lib/payjoin';
@@ -135,7 +136,7 @@ describe('expired send retries', () => {
   const cancelled = { id: 42, cancelledTs: new Date() };
 
   it.each([
-    [cancelled, { reason: 'expired-unfunded', sendId: cancelled.id }],
+    [cancelled, { reason: SendFailureReason.ExpiredUnfunded, sendId: cancelled.id }],
     [{ ...cancelled, cancelledTs: null }, undefined],
     [{ ...cancelled, fallbackTxHex: 'signed' }, undefined],
     [{ ...cancelled, lockedInputs: ['input'] }, undefined],

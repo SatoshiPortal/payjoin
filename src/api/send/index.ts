@@ -18,6 +18,8 @@ function canRestartSend(send: Send | null): send is Send {
 
   const paymentState = [
     send.initializedTs,
+    send.fallbackTs,
+    send.confirmedTs,
     send.txid,
     send.session,
     send.fallbackTxHex,
@@ -74,18 +76,14 @@ export async function send(params: IReqSend): Promise<IRespSend> {
       );
     }
 
-    // Check if the expiry has already passed
-    if (expiry && expiry < new Date()) {
-      logger.error(send, `bip21 already expired at ${expiry.toISOString()}`);
-      throw new JSONRPCErrorException(
-        'bip21 has already expired', 
-        JSONRPCErrorCode.InvalidParams
-      );
+    const previous = await db.send.findUnique({ where: { bip21: params.bip21 } });
+    const expired = expiry.getTime() <= Date.now();
+    if (expired && !previous) {
+      throw new JSONRPCErrorException('bip21 has already expired', JSONRPCErrorCode.InvalidParams);
     }
-
-    if (!(await isValidAddress(address))) {
-        throw new JSONRPCErrorException('Invalid address', JSONRPCErrorCode.InvalidParams);
-      }
+    if (!expired && !(await isValidAddress(address))) {
+      throw new JSONRPCErrorException('Invalid address', JSONRPCErrorCode.InvalidParams);
+    }
 
     const data = {
       bip21: params.bip21,
@@ -97,12 +95,19 @@ export async function send(params: IReqSend): Promise<IRespSend> {
     }
 
     // BIP21 is unique. Reuse only a cancelled, entirely unfunded initialization.
-    const previous = await db.send.findUnique({ where: { bip21: params.bip21 } });
     let sendRecord = previous ?? await db.send.create({ data });
 
     await lock.acquire([sendRecord.id.toString(), address], async () => {
       if (previous) {
         const current = await db.send.findUnique({ where: { id: sendRecord.id } });
+        if (expiry.getTime() <= Date.now() || (current?.expiryTs && current.expiryTs.getTime() <= Date.now())) {
+          throw new JSONRPCErrorException(
+            'bip21 has already expired',
+            JSONRPCErrorCode.InvalidParams,
+            canRestartSend(current) ? { reason: 'expired-unfunded', sendId: current.id } : undefined,
+          );
+        }
+
         if (!canRestartSend(current)) {
           throw new JSONRPCErrorException('Existing send cannot be restarted', JSONRPCErrorCode.InvalidRequest);
         }

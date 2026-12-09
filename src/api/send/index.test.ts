@@ -1,3 +1,4 @@
+import { SendFailureReason } from '../../types/payjoin';
 import { send, validateBip21, registerSendApi } from './index';
 import { addJsonRpcMethod } from '..';
 import { parseBip21, createSender } from '../../lib/payjoin';
@@ -127,5 +128,29 @@ describe('validateBip21', () => {
     jest.mocked(parseBip21).mockReturnValueOnce(expired).mockReturnValueOnce(expired);
     expect(validateBip21({ bip21 })).toEqual({ isvalid: false, bip21, reason: 'bip21 has already expired' });
     await expect(send({ bip21 })).rejects.toMatchObject({ code: -32602, message: 'bip21 has already expired' });
+  });
+});
+
+describe('expired send retries', () => {
+  const bip21 = 'bitcoin:bc1qsendaddress?amount=0.001&pj=https://example.com';
+  const cancelled = { id: 42, cancelledTs: new Date() };
+
+  it.each([
+    [cancelled, { reason: SendFailureReason.ExpiredUnfunded, sendId: cancelled.id }],
+    [{ ...cancelled, cancelledTs: null }, undefined],
+    [{ ...cancelled, fallbackTxHex: 'signed' }, undefined],
+    [{ ...cancelled, lockedInputs: ['input'] }, undefined],
+    [{ ...cancelled, session: 'session' }, undefined],
+    [{ ...cancelled, initializedTs: new Date() }, undefined],
+    [{ ...cancelled, txid: 'txid' }, undefined],
+    [{ ...cancelled, fallbackTs: new Date() }, undefined],
+    [{ ...cancelled, confirmedTs: new Date() }, undefined],
+  ])('reports fallback eligibility from the locked send record %j', async (current, expected) => {
+    jest.clearAllMocks();
+    jest.mocked(parseBip21).mockReturnValueOnce({ ...parseBip21(bip21), expiry: new Date(0) });
+    db.send.findUnique.mockResolvedValueOnce(cancelled).mockResolvedValueOnce(current);
+
+    await expect(send({ bip21 })).rejects.toMatchObject({ code: -32602, data: expected });
+    expect(createSender).not.toHaveBeenCalled();
   });
 });

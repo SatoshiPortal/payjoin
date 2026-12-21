@@ -15,8 +15,8 @@
     "db:generate": "npx prisma generate",
     "db:migrate": "npx prisma migrate dev",
     "db:deploy": "npx prisma generate && npx prisma migrate deploy",
-    "start": "npm run db:deploy && node -r dotenv/config -r tsconfig-paths/register --enable-source-maps build/index.js",
-    "start:dev": "npx prisma migrate dev && ts-node-dev --respawn --transpile-only --ignore-watch node_modules --no-notify -r tsconfig-paths/register -r dotenv/config src/index.ts",
+    "start": "npm run db:deploy && node -r dotenv/config --enable-source-maps build/index.js",
+    "start:dev": "npx prisma migrate dev && ts-node-dev --respawn --transpile-only --ignore-watch node_modules --no-notify -r dotenv/config src/index.ts",
     "test": "jest --config jest.config.js --forceExit --runInBand",
     "lint": "eslint . --ext .ts",
     "lintfix": "eslint . --ext .ts --fix"
@@ -42,7 +42,6 @@
     "ts-jest": "29.4.15",
     "ts-node": "10.9.2",
     "ts-node-dev": "2.0.0",
-    "tsconfig-paths": "4.2.0",
     "typescript": "5.9.3",
     "typescript-eslint": "8.75.0"
   },
@@ -67,11 +66,10 @@
     "express": "4.22.3",
     "https-proxy-agent": "7.0.6",
     "json-rpc-2.0": "1.8.1",
-    "payjoin": "file:vendor/payjoin-1.0.0.tgz",
+    "payjoin": "0.26.0",
     "pg": "8.23.1",
     "rimraf": "6.1.5",
     "sync-request": "6.1.0",
-    "tslog": "4.11.0",
-    "uniffi-bindgen-react-native": "github:spacebear21/uniffi-bindgen-react-native#tsconfig-module-nodenext"
+    "tslog": "4.11.0"
   }
 }

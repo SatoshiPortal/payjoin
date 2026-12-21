@@ -1,6 +1,6 @@
 # Payjoin Cypherapp
 
-This payjoin cypherapp is a basic implementation that makes use of payjoin from https://github.com/payjoin/rust-payjoin and payjoin-typescript https://github.com/SatoshiPortal/payjoin-typescript.
+This Cypherapp uses the official [payjoin npm package](https://www.npmjs.com/package/payjoin), which provides JavaScript and WebAssembly bindings for the [Rust Payjoin Development Kit](https://github.com/payjoin/rust-payjoin).
 
 The API is simple and handles two request types: send and receive.
 

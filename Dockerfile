@@ -1,4 +1,4 @@
-FROM node:22.23.5-bookworm-slim AS build-base
+FROM node:22.24.0-bookworm-slim AS build-base
 
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     jq \
@@ -9,15 +9,13 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /payjoin
-# Locally-built payjoin bindings referenced as file:vendor/payjoin-1.0.0.tgz (see vendor/README.md).
-COPY vendor /payjoin/vendor
 COPY package.json package-lock.json /payjoin/
 RUN npm ci
 
 #--------------------------------------------------------------
 
 # Development image
-FROM node:22.23.5-bookworm-slim AS dev
+FROM node:22.24.0-bookworm-slim AS dev
 
 WORKDIR /payjoin
 
@@ -46,7 +44,7 @@ CMD ["npm", "run", "start:dev"]
 #--------------------------------------------------------------
 
 # Production image
-FROM node:22.23.5-bookworm-slim AS prod
+FROM node:22.24.0-bookworm-slim AS prod
 
 WORKDIR /payjoin
 

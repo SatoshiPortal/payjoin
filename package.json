@@ -29,9 +29,9 @@
     "@types/axios": "0.14.4",
     "@types/express": "5.0.1",
     "@types/jest": "29.5.14",
-    "@types/node": "22.20.7",
-    "@typescript-eslint/eslint-plugin": "8.74.0",
-    "@typescript-eslint/parser": "8.74.0",
+    "@types/node": "22.20.8",
+    "@typescript-eslint/eslint-plugin": "8.75.0",
+    "@typescript-eslint/parser": "8.75.0",
     "eslint": "9.39.4",
     "eslint-plugin-prettier": "5.5.7",
     "globals": "15.15.0",
@@ -44,7 +44,7 @@
     "ts-node-dev": "2.0.0",
     "tsconfig-paths": "4.2.0",
     "typescript": "5.9.3",
-    "typescript-eslint": "8.74.0"
+    "typescript-eslint": "8.75.0"
   },
   "overrides": {
     "minimatch": "9.0.9",
@@ -69,7 +69,7 @@
     "json-rpc-2.0": "1.8.1",
     "payjoin": "file:vendor/payjoin-1.0.0.tgz",
     "pg": "8.23.1",
-    "rimraf": "6.1.4",
+    "rimraf": "6.1.5",
     "sync-request": "6.1.0",
     "tslog": "4.11.0",
     "uniffi-bindgen-react-native": "github:spacebear21/uniffi-bindgen-react-native#tsconfig-module-nodenext"

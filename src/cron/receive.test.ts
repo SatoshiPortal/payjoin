@@ -732,11 +732,33 @@ describe('releaseReservedInput', () => {
       txid: PROPOSAL_TXID,
       confirmedTs: new Date(),
     }));
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: PROPOSAL_TXID,
+      vin: [{ txid: RESERVED_TXID, vout: 1 }],
+    } });
+
+    await releaseReservedInput(reservedSess(), mockConfig as Config);
+
+    expect(cnClient.getTransaction).toHaveBeenCalledWith(PROPOSAL_TXID);
+    expect(cnClient.lockUnspent).not.toHaveBeenCalled();
+    expect(db.receive.update).toHaveBeenCalledWith(CLEAR_CALL);
+  });
+
+  it('keeps the claim when a confirmed unrelated payment was misclassified as the proposal', async () => {
+    db.receive.findUnique.mockResolvedValue(reservedSess({
+      session: POSTED_SESSION,
+      txid: PROPOSAL_TXID,
+      confirmedTs: new Date(),
+    }));
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: PROPOSAL_TXID,
+      vin: [{ txid: 'a'.repeat(64), vout: 0 }],
+    } });
 
     await releaseReservedInput(reservedSess(), mockConfig as Config);
 
     expect(cnClient.lockUnspent).not.toHaveBeenCalled();
-    expect(db.receive.update).toHaveBeenCalledWith(CLEAR_CALL);
+    expect(db.receive.update).not.toHaveBeenCalled();
   });
 
   it('unlocks for real when the conflicting original confirms instead of the payjoin', async () => {

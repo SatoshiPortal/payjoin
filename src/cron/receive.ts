@@ -8,7 +8,7 @@ import { LockManager } from "../lib/Locker";
 import Utils from "../lib/Utils";
 import { AxiosError } from "axios";
 import { arrayBufferToHex, assertFeeLimits, describePayjoinError, extractCommittedInputs, extractFeeFromPsbt, extractReplyableError, fetchSessionResponse, hexToArrayBuffer, sessionHasPostedProposal } from "../lib/payjoin";
-import { addressCallbackUrl } from "../api/callback/address";
+import { addressCallbackUrl, transactionSpendsReservedInput } from "../api/callback/address";
 import { ReceiverPersister } from "../lib/persister";
 import { claimSeenInputsForSession, outpointKey, SeenInputConflictError, SeenOutpoint } from "../lib/seenInputs";
 
@@ -898,8 +898,17 @@ export async function releaseReservedInput(receiveSess: Receive, config: Config)
             return;
           }
         } else if (!fresh.fallbackTs) {
-          // row.txid is the proposal itself (only the non-payjoin/fallback
-          // paths overwrite it), so the confirmed tx spent our input
+          // Only a transaction spending our input lets us clear the claim
+          // without an unlock. A misclassified payment can leave the coin
+          // persistently locked even after this database claim is cleared.
+          const confirmedTx = fresh.txid
+            ? (await cnClient.getTransaction(fresh.txid)).result
+            : undefined;
+          if (!confirmedTx || !transactionSpendsReservedInput(fresh, confirmedTx)) {
+            logger.warn(releaseReservedInput,
+              `session ${fresh.id}: confirmed tx ${fresh.txid} does not spend reserved input — keeping reservation`);
+            return;
+          }
           spentByPayjoin = true;
         }
       }

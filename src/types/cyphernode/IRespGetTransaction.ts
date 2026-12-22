@@ -2,6 +2,8 @@ import { IResponseError } from "../jsonrpc/IResponseMessage";
 
 export interface ITxVin {
   coinbase: string;
+  txid?: string;
+  vout?: number;
   txinwitness: string[];
   sequence: number;
 }

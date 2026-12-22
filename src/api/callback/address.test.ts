@@ -1,6 +1,5 @@
 import { handleAddressCallback, retryAddressCallbacks } from './address';
 import { Prisma, Receive } from '@prisma/client';
-import { config } from '../../config';
 import Utils from '../../lib/Utils';
 
 // ---------------------------------------------------------------------------
@@ -392,12 +391,14 @@ describe('handleAddressCallback — receive, txid mismatch classification', () =
     const row = makeReceiveRow({ txid: GUESSED_TXID, reservedInputTxid: RESERVED_TXID, reservedInputVout: RESERVED_VOUT });
     db.receive.findFirst.mockResolvedValue(row);
     db.receive.update.mockResolvedValue({ ...row, txid: REAL_TXID });
-    // reserved outpoint no longer appears in listunspent -> it has been spent
-    cnClient.listUnspent.mockResolvedValue({ result: { utxos: [] } });
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 0,
+      vin: [{ txid: RESERVED_TXID, vout: RESERVED_VOUT }],
+      vout: [{ value: 0.0024943, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
 
     await handleAddressCallback(webhookData({ txid: REAL_TXID }), 'receive', CALLBACK_TOKEN);
 
-    expect(cnClient.listUnspent).toHaveBeenCalledWith({ wallet: config.RECEIVE_WALLET });
     expect(db.receive.update).toHaveBeenCalledWith({
       where: { id: row.id },
       data: expect.objectContaining({ txid: REAL_TXID }),
@@ -415,14 +416,15 @@ describe('handleAddressCallback — receive, txid mismatch classification', () =
     const row = makeReceiveRow({ txid: GUESSED_TXID, reservedInputTxid: RESERVED_TXID, reservedInputVout: RESERVED_VOUT });
     db.receive.findFirst.mockResolvedValue(row);
     db.receive.update.mockResolvedValue({ ...row, txid: REAL_TXID, nonPayjoinTs: new Date() });
-    // our reserved coin is untouched -> whatever this transaction is, it isn't our payjoin
-    cnClient.listUnspent.mockResolvedValue({
-      result: { utxos: [{ txid: RESERVED_TXID, vout: RESERVED_VOUT, address: 'x', label: '', scriptPubKey: '', amount: 0.0015, confirmations: 1, spendable: true, solvable: true, safe: true }] },
-    });
+    // The real transaction spends a sender input, not our locked receiver coin.
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 0,
+      vin: [{ txid: GUESSED_TXID, vout: 0 }],
+      vout: [{ value: 0.0024943, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
 
     await handleAddressCallback(webhookData({ txid: REAL_TXID, sent_amount: 0.00012345 }), 'receive', CALLBACK_TOKEN);
 
-    expect(cnClient.listUnspent).toHaveBeenCalledWith({ wallet: config.RECEIVE_WALLET });
     expect(db.receive.update).toHaveBeenCalledWith({
       where: { id: row.id },
       data: {
@@ -441,6 +443,34 @@ describe('handleAddressCallback — receive, txid mismatch classification', () =
         nonPayjoinTs: expect.any(Date),
       },
     });
+  });
+
+  it('reports a confirmed 546-sat payment as 546 sats despite a reserved receiver input', async () => {
+    const row = makeReceiveRow({
+      amount: 100_000_000n,
+      receiverInAmount: 100_000_000n,
+      receiverOutAmount: 200_000_000n,
+      reservedInputTxid: RESERVED_TXID,
+      reservedInputVout: RESERVED_VOUT,
+    });
+    db.receive.findFirst.mockResolvedValue(row);
+    db.receive.update.mockImplementation(async ({ data }: any) => ({ ...row, ...data }));
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 1,
+      vin: [{ txid: GUESSED_TXID, vout: 0 }],
+      vout: [{ value: 0.00000546, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
+
+    await handleAddressCallback(webhookData({ confirmations: 1 }), 'receive', CALLBACK_TOKEN);
+
+    expect(db.receive.update.mock.calls[0][0].data).toMatchObject({
+      amount: 546n,
+      confirmedTs: expect.any(Date),
+      nonPayjoinTs: expect.any(Date),
+    });
+    expect(Utils.post).toHaveBeenCalledWith(CALLBACK_URL, expect.objectContaining({
+      status: 'confirmed', amount: '546', txid: REAL_TXID,
+    }));
   });
 
   it('classifies a mismatch as a genuine non-payjoin transaction when the session never reserved a receiver input', async () => {
@@ -490,9 +520,11 @@ describe('handleAddressCallback — receive, txid mismatch classification', () =
     db.receive.findFirst.mockResolvedValue(row);
     db.receive.update.mockResolvedValue({ ...row, txid: REAL_TXID });
     // a real fallback broadcast never spends the receiver's reserved contribution coin
-    cnClient.listUnspent.mockResolvedValue({
-      result: { utxos: [{ txid: RESERVED_TXID, vout: RESERVED_VOUT, address: 'x', label: '', scriptPubKey: '', amount: 0.0015, confirmations: 1, spendable: true, solvable: true, safe: true }] },
-    });
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 0,
+      vin: [{ txid: GUESSED_TXID, vout: 0 }],
+      vout: [{ value: 0.0024943, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
 
     await handleAddressCallback(webhookData({ txid: REAL_TXID, sent_amount: 0.001 }), 'receive', CALLBACK_TOKEN);
 

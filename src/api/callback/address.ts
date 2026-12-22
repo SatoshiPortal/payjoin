@@ -43,15 +43,16 @@ function amountPaidToAddress(
 // decodedFinalPsbtResult — so it's wrong whenever an input's finalized form needs a
 // real scriptSig, e.g. the receiver contributing a P2SH-wrapped coin). A mismatch
 // against the real on-chain txid therefore does NOT by itself mean "non-payjoin": if
-// our own reserved input has been spent, nothing but our own signed proposal could
-// have spent it, so this is genuinely our payjoin under a different real txid.
-async function reservedInputWasSpent(payjoin: Receive): Promise<boolean> {
+// the observed transaction spends our reserved input, it is our proposal under a
+// different real txid. listunspent cannot prove this because it omits locked coins.
+export function transactionSpendsReservedInput(
+  payjoin: Receive,
+  transaction: { vin: Array<{ txid?: string; vout?: number }> },
+): boolean {
   if (!payjoin.reservedInputTxid || payjoin.reservedInputVout == null) return false;
-  const { result } = await cnClient.listUnspent({ wallet: config.RECEIVE_WALLET });
-  const stillUnspent = result?.utxos.some(
-    u => u.txid === payjoin.reservedInputTxid && u.vout === payjoin.reservedInputVout
+  return transaction.vin.some(
+    input => input.txid === payjoin.reservedInputTxid && input.vout === payjoin.reservedInputVout
   );
-  return !stillUnspent;
 }
 
 export async function handleAddressCallback(data: any, type: "send" | "receive", token?: string) {
@@ -145,7 +146,7 @@ export async function handleAddressCallback(data: any, type: "send" | "receive",
       }
 
       const mismatched = type === "receive" && data.txid !== payjoin.txid;
-      const looksLikeOurPayjoin = mismatched && await reservedInputWasSpent(payjoin as Receive);
+      const looksLikeOurPayjoin = mismatched && transactionSpendsReservedInput(payjoin as Receive, transaction);
 
       const updateData: any = {
         txid: data.txid,

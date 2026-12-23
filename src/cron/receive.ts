@@ -618,6 +618,17 @@ async function processReceiveSession(receiveSess: Receive, config: Config) {
               senderOutAmount: senderTotalOutputAmount,
               txInputs,
               txOutputs,
+              proposalSnapshot: {
+                amount: updateAmount.toString(),
+                fee: totalFee.toString(),
+                receiverFee: receiverFee.toString(),
+                receiverInAmount: receiverTotalInputAmount.toString(),
+                receiverOutAmount: receiverTotalOutputAmount.toString(),
+                senderInAmount: senderTotalInputAmount.toString(),
+                senderOutAmount: senderTotalOutputAmount.toString(),
+                txInputs,
+                txOutputs,
+              },
             }
           });
           logger.info(processReceiveSession, 'updated session with txid:', txid, receiveSess.id, updateResult);

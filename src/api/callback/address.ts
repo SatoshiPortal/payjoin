@@ -38,6 +38,29 @@ function amountPaidToAddress(
     .reduce((total, output) => total + Utils.btcToSats(output.value), 0n);
 }
 
+function proposalAccounting(receive: Receive) {
+  const snapshot = receive.proposalSnapshot;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  const fields = ["amount", "fee", "receiverFee", "receiverInAmount", "receiverOutAmount", "senderInAmount", "senderOutAmount"];
+  if (!fields.every(field => typeof snapshot[field] === "string")
+    || !Array.isArray(snapshot.txInputs) || !Array.isArray(snapshot.txOutputs)) return null;
+  try {
+    return {
+      amount: BigInt(snapshot.amount as string),
+      fee: BigInt(snapshot.fee as string),
+      receiverFee: BigInt(snapshot.receiverFee as string),
+      receiverInAmount: BigInt(snapshot.receiverInAmount as string),
+      receiverOutAmount: BigInt(snapshot.receiverOutAmount as string),
+      senderInAmount: BigInt(snapshot.senderInAmount as string),
+      senderOutAmount: BigInt(snapshot.senderOutAmount as string),
+      txInputs: snapshot.txInputs,
+      txOutputs: snapshot.txOutputs,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // The txid stored at proposal time is only a guess (decodepsbt reports the PSBT's
 // global unsigned tx, which has every scriptSig emptied — see receive.ts around
 // decodedFinalPsbtResult — so it's wrong whenever an input's finalized form needs a
@@ -146,7 +169,10 @@ export async function handleAddressCallback(data: any, type: "send" | "receive",
       }
 
       const mismatched = type === "receive" && data.txid !== payjoin.txid;
-      const looksLikeOurPayjoin = mismatched && transactionSpendsReservedInput(payjoin as Receive, transaction);
+      const spendsReservedInput = type === "receive"
+        && (mismatched || payjoin.nonPayjoinTs || payjoin.fallbackTs)
+        && transactionSpendsReservedInput(payjoin as Receive, transaction);
+      const looksLikeOurPayjoin = mismatched && spendsReservedInput;
 
       const updateData: any = {
         txid: data.txid,
@@ -177,6 +203,14 @@ export async function handleAddressCallback(data: any, type: "send" | "receive",
 
       if (type === "receive") {
         const ordinaryPayment = mismatched && !looksLikeOurPayjoin;
+        if (spendsReservedInput && (payjoin.nonPayjoinTs || payjoin.fallbackTs)) {
+          const proposal = proposalAccounting(payjoin as Receive);
+          if (!proposal || paidAmount !== proposal.receiverOutAmount) {
+            logger.error(handleAddressCallback, `cannot restore proposal accounting for receive ${payjoin.id}`);
+            return;
+          }
+          Object.assign(updateData, proposal, { nonPayjoinTs: null, fallbackTs: null });
+        }
         if (ordinaryPayment) {
           updateData.amount = paidAmount;
           if (payjoin.fallbackTs) {
@@ -186,7 +220,7 @@ export async function handleAddressCallback(data: any, type: "send" | "receive",
             updateData.nonPayjoinTs = new Date();
           }
         }
-        if (ordinaryPayment || payjoin.fallbackTs || payjoin.nonPayjoinTs) {
+        if (ordinaryPayment || (!spendsReservedInput && (payjoin.fallbackTs || payjoin.nonPayjoinTs))) {
           updateData.senderInAmount = null;
           updateData.senderOutAmount = null;
           updateData.receiverInAmount = 0n;

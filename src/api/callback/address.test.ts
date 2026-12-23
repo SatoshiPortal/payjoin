@@ -1,6 +1,5 @@
 import { handleAddressCallback, retryAddressCallbacks } from './address';
 import { Prisma, Receive } from '@prisma/client';
-import { config } from '../../config';
 import Utils from '../../lib/Utils';
 
 // ---------------------------------------------------------------------------
@@ -62,6 +61,7 @@ const logger       = require('../../lib/Log2File').default;
 const RECEIVE_ADDRESS  = 'bc1qreceiveaddresspaidbysenderrr';
 const GUESSED_TXID      = 'aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111';
 const REAL_TXID          = 'bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222';
+const ORDINARY_TXID      = 'dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444';
 const RESERVED_TXID     = 'cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333';
 const RESERVED_VOUT     = 1;
 const CALLBACK_URL       = 'https://example.com/callback';
@@ -79,6 +79,7 @@ function makeReceiveRow(overrides: Partial<Receive> = {}): Receive {
     senderOutAmount: 20_477n,
     txInputs: null,
     txOutputs: null,
+    proposalSnapshot: null,
     txid: GUESSED_TXID,
     fee: 2_381n,
     receiverFee: 0n,
@@ -392,12 +393,14 @@ describe('handleAddressCallback — receive, txid mismatch classification', () =
     const row = makeReceiveRow({ txid: GUESSED_TXID, reservedInputTxid: RESERVED_TXID, reservedInputVout: RESERVED_VOUT });
     db.receive.findFirst.mockResolvedValue(row);
     db.receive.update.mockResolvedValue({ ...row, txid: REAL_TXID });
-    // reserved outpoint no longer appears in listunspent -> it has been spent
-    cnClient.listUnspent.mockResolvedValue({ result: { utxos: [] } });
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 0,
+      vin: [{ txid: RESERVED_TXID, vout: RESERVED_VOUT }],
+      vout: [{ value: 0.0024943, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
 
     await handleAddressCallback(webhookData({ txid: REAL_TXID }), 'receive', CALLBACK_TOKEN);
 
-    expect(cnClient.listUnspent).toHaveBeenCalledWith({ wallet: config.RECEIVE_WALLET });
     expect(db.receive.update).toHaveBeenCalledWith({
       where: { id: row.id },
       data: expect.objectContaining({ txid: REAL_TXID }),
@@ -411,18 +414,154 @@ describe('handleAddressCallback — receive, txid mismatch classification', () =
     expect(data).not.toHaveProperty('nonPayjoinTs');
   });
 
+  it.each([
+    ['ordinary first', true, 200_000n],
+    ['Payjoin first', false, 10_000n],
+  ] as const)('restores confirmed Payjoin accounting after %s', async (_label, ordinaryFirst, ordinaryAmount) => {
+    const snapshot = {
+      amount: '100000', fee: '277', receiverFee: '68',
+      receiverInAmount: '120000', receiverOutAmount: '219932',
+      senderInAmount: '1100000', senderOutAmount: '999791',
+      txInputs: [{ ownedBy: 'receiver', amount: '120000' }],
+      txOutputs: [{ ownedBy: 'receiver', amount: '219932' }],
+    };
+    let row = makeReceiveRow({
+      reservedInputTxid: RESERVED_TXID, reservedInputVout: RESERVED_VOUT,
+      session: '["PostedPayjoinProposal"]',
+      proposalSnapshot: snapshot,
+      receiverInAmount: 120_000n, receiverOutAmount: 219_932n,
+      receiverFee: 68n, txInputs: snapshot.txInputs, txOutputs: snapshot.txOutputs,
+    });
+    let payjoinConfirmations = 0;
+    db.receive.findFirst.mockImplementation(async () => row);
+    db.receive.update.mockImplementation(async ({ data }: any) => (row = { ...row, ...data }));
+    cnClient.getTransaction.mockImplementation(async (txid: string) => ({ result: {
+      txid, confirmations: txid === REAL_TXID ? payjoinConfirmations : 0,
+      vin: [{ txid: txid === REAL_TXID ? RESERVED_TXID : GUESSED_TXID,
+        vout: txid === REAL_TXID ? RESERVED_VOUT : 0 }],
+      vout: [{ value: txid === REAL_TXID ? 0.00219932 : Number(ordinaryAmount) / 1e8,
+        scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } }));
+
+    const ordinary = () => handleAddressCallback(webhookData({ txid: ORDINARY_TXID }), 'receive', CALLBACK_TOKEN);
+    const payjoin = () => handleAddressCallback(webhookData({ txid: REAL_TXID }), 'receive', CALLBACK_TOKEN);
+    if (ordinaryFirst) await ordinary();
+    await payjoin();
+    if (!ordinaryFirst) await ordinary();
+    expect(Utils.post).toHaveBeenCalledWith(CALLBACK_URL, expect.objectContaining({
+      status: 'non-payjoin', amount: String(ordinaryAmount), txid: ORDINARY_TXID,
+    }));
+    expect(row.amount).toBe(ordinaryFirst ? 100_000n : ordinaryAmount);
+
+    payjoinConfirmations = 1;
+    await payjoin();
+
+    expect(row).toMatchObject({
+      txid: REAL_TXID, amount: 100_000n, nonPayjoinTs: null,
+      confirmedTs: expect.any(Date), receiverFee: 68n,
+      receiverInAmount: 120_000n, receiverOutAmount: 219_932n,
+      txInputs: snapshot.txInputs, txOutputs: snapshot.txOutputs,
+    });
+    const confirmedWebhook = (Utils.post as jest.Mock).mock.calls.at(-1)[1];
+    expect(confirmedWebhook).toMatchObject({ status: 'confirmed', txid: REAL_TXID, amount: '100000' });
+    expect(confirmedWebhook).not.toHaveProperty('proposalSnapshot');
+  });
+
+  it('restores a Payjoin that replaces an unconfirmed fallback', async () => {
+    const row = makeReceiveRow({
+      txid: ORDINARY_TXID, amount: 50_000n, fallbackTs: new Date(),
+      reservedInputTxid: RESERVED_TXID, reservedInputVout: RESERVED_VOUT,
+      proposalSnapshot: {
+        amount: '100000', fee: '277', receiverFee: '68',
+        receiverInAmount: '120000', receiverOutAmount: '219932',
+        senderInAmount: '1100000', senderOutAmount: '999791',
+        txInputs: [], txOutputs: [],
+      },
+    });
+    db.receive.findFirst.mockResolvedValue(row);
+    db.receive.update.mockImplementation(async ({ data }: any) => ({ ...row, ...data }));
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 1,
+      vin: [{ txid: RESERVED_TXID, vout: RESERVED_VOUT }],
+      vout: [{ value: 0.00219932, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
+
+    await handleAddressCallback(webhookData(), 'receive', CALLBACK_TOKEN);
+
+    expect(db.receive.update.mock.calls[0][0].data).toMatchObject({
+      amount: 100_000n, fallbackTs: null, confirmedTs: expect.any(Date), receiverFee: 68n,
+    });
+  });
+
+  it('does not confirm a stale amount when an older proposal has no snapshot', async () => {
+    const row = makeReceiveRow({
+      txid: ORDINARY_TXID, amount: 200_000n, nonPayjoinTs: new Date(),
+      reservedInputTxid: RESERVED_TXID, reservedInputVout: RESERVED_VOUT,
+    });
+    db.receive.findFirst.mockResolvedValue(row);
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 1,
+      vin: [{ txid: RESERVED_TXID, vout: RESERVED_VOUT }],
+      vout: [{ value: 0.00219932, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
+
+    await handleAddressCallback(webhookData(), 'receive', CALLBACK_TOKEN);
+
+    expect(db.receive.update).not.toHaveBeenCalled();
+    expect(Utils.post).not.toHaveBeenCalled();
+  });
+
+  it('does not classify a competing payment if the transaction inputs are unavailable', async () => {
+    const row = makeReceiveRow({ reservedInputTxid: RESERVED_TXID, reservedInputVout: RESERVED_VOUT });
+    db.receive.findFirst.mockResolvedValue(row);
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 1,
+      vout: [{ value: 0.002, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
+
+    await handleAddressCallback(webhookData(), 'receive', CALLBACK_TOKEN);
+
+    expect(db.receive.update).not.toHaveBeenCalled();
+    expect(Utils.post).not.toHaveBeenCalled();
+  });
+
+  it('does not restore proposal accounting for a different receiver output', async () => {
+    const row = makeReceiveRow({
+      txid: ORDINARY_TXID, amount: 200_000n, nonPayjoinTs: new Date(),
+      reservedInputTxid: RESERVED_TXID, reservedInputVout: RESERVED_VOUT,
+      proposalSnapshot: {
+        amount: '100000', fee: '277', receiverFee: '68',
+        receiverInAmount: '120000', receiverOutAmount: '219932',
+        senderInAmount: '1100000', senderOutAmount: '999791',
+        txInputs: [], txOutputs: [],
+      },
+    });
+    db.receive.findFirst.mockResolvedValue(row);
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 1,
+      vin: [{ txid: RESERVED_TXID, vout: RESERVED_VOUT }],
+      vout: [{ value: 0.00219931, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
+
+    await handleAddressCallback(webhookData(), 'receive', CALLBACK_TOKEN);
+
+    expect(db.receive.update).not.toHaveBeenCalled();
+    expect(Utils.post).not.toHaveBeenCalled();
+  });
+
   it('classifies a mismatch as a genuine non-payjoin transaction when the reserved input is still unspent', async () => {
     const row = makeReceiveRow({ txid: GUESSED_TXID, reservedInputTxid: RESERVED_TXID, reservedInputVout: RESERVED_VOUT });
     db.receive.findFirst.mockResolvedValue(row);
     db.receive.update.mockResolvedValue({ ...row, txid: REAL_TXID, nonPayjoinTs: new Date() });
-    // our reserved coin is untouched -> whatever this transaction is, it isn't our payjoin
-    cnClient.listUnspent.mockResolvedValue({
-      result: { utxos: [{ txid: RESERVED_TXID, vout: RESERVED_VOUT, address: 'x', label: '', scriptPubKey: '', amount: 0.0015, confirmations: 1, spendable: true, solvable: true, safe: true }] },
-    });
+    // The real transaction spends a sender input, not our locked receiver coin.
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 0,
+      vin: [{ txid: GUESSED_TXID, vout: 0 }],
+      vout: [{ value: 0.0024943, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
 
     await handleAddressCallback(webhookData({ txid: REAL_TXID, sent_amount: 0.00012345 }), 'receive', CALLBACK_TOKEN);
 
-    expect(cnClient.listUnspent).toHaveBeenCalledWith({ wallet: config.RECEIVE_WALLET });
     expect(db.receive.update).toHaveBeenCalledWith({
       where: { id: row.id },
       data: {
@@ -441,6 +580,34 @@ describe('handleAddressCallback — receive, txid mismatch classification', () =
         nonPayjoinTs: expect.any(Date),
       },
     });
+  });
+
+  it('reports a confirmed 546-sat payment as 546 sats despite a reserved receiver input', async () => {
+    const row = makeReceiveRow({
+      amount: 100_000_000n,
+      receiverInAmount: 100_000_000n,
+      receiverOutAmount: 200_000_000n,
+      reservedInputTxid: RESERVED_TXID,
+      reservedInputVout: RESERVED_VOUT,
+    });
+    db.receive.findFirst.mockResolvedValue(row);
+    db.receive.update.mockImplementation(async ({ data }: any) => ({ ...row, ...data }));
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 1,
+      vin: [{ txid: GUESSED_TXID, vout: 0 }],
+      vout: [{ value: 0.00000546, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
+
+    await handleAddressCallback(webhookData({ confirmations: 1 }), 'receive', CALLBACK_TOKEN);
+
+    expect(db.receive.update.mock.calls[0][0].data).toMatchObject({
+      amount: 546n,
+      confirmedTs: expect.any(Date),
+      nonPayjoinTs: expect.any(Date),
+    });
+    expect(Utils.post).toHaveBeenCalledWith(CALLBACK_URL, expect.objectContaining({
+      status: 'confirmed', amount: '546', txid: REAL_TXID,
+    }));
   });
 
   it('classifies a mismatch as a genuine non-payjoin transaction when the session never reserved a receiver input', async () => {
@@ -490,9 +657,11 @@ describe('handleAddressCallback — receive, txid mismatch classification', () =
     db.receive.findFirst.mockResolvedValue(row);
     db.receive.update.mockResolvedValue({ ...row, txid: REAL_TXID });
     // a real fallback broadcast never spends the receiver's reserved contribution coin
-    cnClient.listUnspent.mockResolvedValue({
-      result: { utxos: [{ txid: RESERVED_TXID, vout: RESERVED_VOUT, address: 'x', label: '', scriptPubKey: '', amount: 0.0015, confirmations: 1, spendable: true, solvable: true, safe: true }] },
-    });
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: REAL_TXID, confirmations: 0,
+      vin: [{ txid: GUESSED_TXID, vout: 0 }],
+      vout: [{ value: 0.0024943, scriptPubKey: { address: RECEIVE_ADDRESS } }],
+    } });
 
     await handleAddressCallback(webhookData({ txid: REAL_TXID, sent_amount: 0.001 }), 'receive', CALLBACK_TOKEN);
 

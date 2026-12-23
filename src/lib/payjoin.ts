@@ -463,7 +463,7 @@ export function appendReceiveStatus(receive: Receive) {
   }
 
   return {
-    ...Utils.omit(receive, ['session', 'reservedInputTxid', 'reservedInputVout', 'callbackToken']),
+    ...Utils.omit(receive, ['session', 'reservedInputTxid', 'reservedInputVout', 'callbackToken', 'proposalSnapshot']),
     status
   } as IRespReceive;
 }

@@ -26,7 +26,9 @@ jest.mock('../lib/globals', () => ({
     sendRawTransaction: jest.fn(),
     lockUnspent: jest.fn(),
     listUnspent: jest.fn(),
+    listLockUnspent: jest.fn(),
     getTransaction: jest.fn(),
+    testMempoolAccept: jest.fn(),
   },
   syncCnClient: {},
   lock: {
@@ -93,6 +95,7 @@ function makeReceiveSess(overrides: Partial<Receive> = {}): Receive {
     senderOutAmount: null,
     txInputs: null,
     txOutputs: null,
+    proposalSnapshot: null,
     txid: null,
     fee: null,
     receiverFee: null,
@@ -732,11 +735,33 @@ describe('releaseReservedInput', () => {
       txid: PROPOSAL_TXID,
       confirmedTs: new Date(),
     }));
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: PROPOSAL_TXID,
+      vin: [{ txid: RESERVED_TXID, vout: 1 }],
+    } });
+
+    await releaseReservedInput(reservedSess(), mockConfig as Config);
+
+    expect(cnClient.getTransaction).toHaveBeenCalledWith(PROPOSAL_TXID);
+    expect(cnClient.lockUnspent).not.toHaveBeenCalled();
+    expect(db.receive.update).toHaveBeenCalledWith(CLEAR_CALL);
+  });
+
+  it('keeps the claim when a confirmed unrelated payment was misclassified as the proposal', async () => {
+    db.receive.findUnique.mockResolvedValue(reservedSess({
+      session: POSTED_SESSION,
+      txid: PROPOSAL_TXID,
+      confirmedTs: new Date(),
+    }));
+    cnClient.getTransaction.mockResolvedValue({ result: {
+      txid: PROPOSAL_TXID,
+      vin: [{ txid: 'a'.repeat(64), vout: 0 }],
+    } });
 
     await releaseReservedInput(reservedSess(), mockConfig as Config);
 
     expect(cnClient.lockUnspent).not.toHaveBeenCalled();
-    expect(db.receive.update).toHaveBeenCalledWith(CLEAR_CALL);
+    expect(db.receive.update).not.toHaveBeenCalled();
   });
 
   it('unlocks for real when the conflicting original confirms instead of the payjoin', async () => {
@@ -818,6 +843,116 @@ describe('releaseReservedInput', () => {
 
     expect(cnClient.lockUnspent).not.toHaveBeenCalled();
     expect(db.receive.update).not.toHaveBeenCalled();
+  });
+
+  function abandonedPostedSession() {
+    const session = reservedSess({
+      session: POSTED_SESSION,
+      txid: PROPOSAL_TXID,
+      fallbackAbandonedTs: new Date(),
+      confirmedTs: null,
+    });
+    db.receive.findUnique.mockResolvedValue(session);
+    cnClient.decodeRawTransaction.mockResolvedValue({ result: { tx: {
+      txid: FALLBACK_TXID, vin: [{ txid: 'd'.repeat(64), vout: 0 }],
+    } } });
+    cnClient.getTransaction.mockImplementation(async (txid: string) => txid === FALLBACK_TXID
+      ? { error: { code: -5 } }
+      : { result: { confirmations: 2 } });
+    cnClient.testMempoolAccept.mockResolvedValue({ result: [{ allowed: false, 'reject-reason': 'missing-inputs' }] });
+    cnClient.listLockUnspent.mockResolvedValue({ result: { locked_utxos: [{ txid: RESERVED_TXID, vout: 1 }] } });
+    cnClient.lockUnspent.mockResolvedValue({ result: { success: true } });
+    return session;
+  }
+
+  it('unlocks an abandoned posted proposal after its sender input is spent on-chain', async () => {
+    const session = abandonedPostedSession();
+
+    await releaseReservedInput(session, mockConfig as Config);
+
+    expect(cnClient.lockUnspent).toHaveBeenCalledWith(UNLOCK_CALL);
+    expect(db.receive.update).toHaveBeenCalledWith(CLEAR_CALL);
+  });
+
+  it('looks up a shared sender input parent only once', async () => {
+    const session = abandonedPostedSession();
+    cnClient.decodeRawTransaction.mockResolvedValue({ result: { tx: {
+      txid: FALLBACK_TXID,
+      vin: [{ txid: 'd'.repeat(64), vout: 0 }, { txid: 'd'.repeat(64), vout: 1 }],
+    } } });
+
+    await releaseReservedInput(session, mockConfig as Config);
+
+    expect(cnClient.getTransaction).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['unconfirmed parent', { result: { confirmations: 0 } }, { allowed: false, 'reject-reason': 'missing-inputs' }],
+    ['mempool conflict', { result: { confirmations: 2 } }, { allowed: false, 'reject-reason': 'txn-mempool-conflict' }],
+  ])('keeps an abandoned proposal with %s', async (_reason, parent, verdict) => {
+    const session = abandonedPostedSession();
+    cnClient.getTransaction.mockImplementation(async (txid: string) => txid === FALLBACK_TXID
+      ? { error: { code: -5 } }
+      : parent);
+    cnClient.testMempoolAccept.mockResolvedValue({ result: [verdict] });
+
+    await releaseReservedInput(session, mockConfig as Config);
+
+    expect(cnClient.lockUnspent).not.toHaveBeenCalled();
+    expect(db.receive.update).not.toHaveBeenCalled();
+  });
+
+  it('keeps an abandoned proposal if the signed original itself confirmed', async () => {
+    const session = abandonedPostedSession();
+    cnClient.getTransaction.mockResolvedValue({ result: { confirmations: 1 } });
+
+    await releaseReservedInput(session, mockConfig as Config);
+
+    expect(cnClient.lockUnspent).not.toHaveBeenCalled();
+    expect(db.receive.update).not.toHaveBeenCalled();
+  });
+
+  it('finishes cleanup after an unlock succeeds but clearing the database claim fails', async () => {
+    const session = abandonedPostedSession();
+    cnClient.listLockUnspent
+      .mockResolvedValueOnce({ result: { locked_utxos: [{ txid: RESERVED_TXID, vout: 1 }] } })
+      .mockResolvedValueOnce({ result: { locked_utxos: [] } });
+    cnClient.listUnspent.mockResolvedValue({ result: { utxos: [{ txid: RESERVED_TXID, vout: 1 }] } });
+    cnClient.lockUnspent
+      .mockResolvedValueOnce({ result: { success: true } })
+      .mockResolvedValueOnce({ error: { message: 'Invalid parameter, expected locked output' } });
+    db.receive.update.mockRejectedValueOnce(new Error('database unavailable'));
+
+    await releaseReservedInput(session, mockConfig as Config);
+    await releaseReservedInput(session, mockConfig as Config);
+
+    expect(cnClient.lockUnspent).toHaveBeenCalledTimes(2);
+    expect(cnClient.listUnspent).toHaveBeenCalledWith({ wallet: '01' });
+    expect(db.receive.update).toHaveBeenCalledTimes(2);
+    expect(db.receive.update).toHaveBeenLastCalledWith(CLEAR_CALL);
+  });
+
+  it('keeps the database claim if the receiver coin is neither locked nor unspent', async () => {
+    const session = abandonedPostedSession();
+    cnClient.listLockUnspent.mockResolvedValue({ result: { locked_utxos: [] } });
+    cnClient.listUnspent.mockResolvedValue({ result: { utxos: [] } });
+
+    await releaseReservedInput(session, mockConfig as Config);
+
+    expect(cnClient.lockUnspent).not.toHaveBeenCalled();
+    expect(db.receive.update).not.toHaveBeenCalled();
+  });
+
+  it('unlocks after an unrelated confirmed payment when the sender input is spent on-chain', async () => {
+    const session = abandonedPostedSession();
+    const row = { ...session, txid: 'f'.repeat(64), confirmedTs: new Date(),
+      nonPayjoinTs: new Date(), fallbackAbandonedTs: null };
+    db.receive.findUnique.mockResolvedValue(row);
+
+    await releaseReservedInput(row, mockConfig as Config);
+
+    expect(cnClient.lockUnspent).toHaveBeenCalledWith(UNLOCK_CALL);
+    expect(db.receive.update).toHaveBeenCalledWith(CLEAR_CALL);
   });
 
   it('keeps a wedged "neither payjoin nor original" session reserved after grace', async () => {

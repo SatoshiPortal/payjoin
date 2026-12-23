@@ -76,6 +76,7 @@ function makeReceive(overrides: Partial<Receive> = {}): Receive {
     senderOutAmount: null,
     txInputs: null,
     txOutputs: null,
+    proposalSnapshot: null,
     txid: null,
     fee: null,
     receiverFee: null,

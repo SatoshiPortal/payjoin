@@ -38,20 +38,44 @@ function amountPaidToAddress(
     .reduce((total, output) => total + Utils.btcToSats(output.value), 0n);
 }
 
+function proposalAccounting(receive: Receive) {
+  const snapshot = receive.proposalSnapshot;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  const fields = ["amount", "fee", "receiverFee", "receiverInAmount", "receiverOutAmount", "senderInAmount", "senderOutAmount"];
+  if (!fields.every(field => typeof snapshot[field] === "string")
+    || !Array.isArray(snapshot.txInputs) || !Array.isArray(snapshot.txOutputs)) return null;
+  try {
+    return {
+      amount: BigInt(snapshot.amount as string),
+      fee: BigInt(snapshot.fee as string),
+      receiverFee: BigInt(snapshot.receiverFee as string),
+      receiverInAmount: BigInt(snapshot.receiverInAmount as string),
+      receiverOutAmount: BigInt(snapshot.receiverOutAmount as string),
+      senderInAmount: BigInt(snapshot.senderInAmount as string),
+      senderOutAmount: BigInt(snapshot.senderOutAmount as string),
+      txInputs: snapshot.txInputs,
+      txOutputs: snapshot.txOutputs,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // The txid stored at proposal time is only a guess (decodepsbt reports the PSBT's
 // global unsigned tx, which has every scriptSig emptied — see receive.ts around
 // decodedFinalPsbtResult — so it's wrong whenever an input's finalized form needs a
 // real scriptSig, e.g. the receiver contributing a P2SH-wrapped coin). A mismatch
 // against the real on-chain txid therefore does NOT by itself mean "non-payjoin": if
-// our own reserved input has been spent, nothing but our own signed proposal could
-// have spent it, so this is genuinely our payjoin under a different real txid.
-async function reservedInputWasSpent(payjoin: Receive): Promise<boolean> {
+// the observed transaction spends our reserved input, it is our proposal under a
+// different real txid. listunspent cannot prove this because it omits locked coins.
+export function transactionSpendsReservedInput(
+  payjoin: Receive,
+  transaction: { vin: Array<{ txid?: string; vout?: number }> },
+): boolean {
   if (!payjoin.reservedInputTxid || payjoin.reservedInputVout == null) return false;
-  const { result } = await cnClient.listUnspent({ wallet: config.RECEIVE_WALLET });
-  const stillUnspent = result?.utxos.some(
-    u => u.txid === payjoin.reservedInputTxid && u.vout === payjoin.reservedInputVout
+  return transaction.vin.some(
+    input => input.txid === payjoin.reservedInputTxid && input.vout === payjoin.reservedInputVout
   );
-  return !stillUnspent;
 }
 
 export async function handleAddressCallback(data: any, type: "send" | "receive", token?: string) {
@@ -145,7 +169,10 @@ export async function handleAddressCallback(data: any, type: "send" | "receive",
       }
 
       const mismatched = type === "receive" && data.txid !== payjoin.txid;
-      const looksLikeOurPayjoin = mismatched && await reservedInputWasSpent(payjoin as Receive);
+      const spendsReservedInput = type === "receive"
+        && (mismatched || payjoin.nonPayjoinTs || payjoin.fallbackTs)
+        && transactionSpendsReservedInput(payjoin as Receive, transaction);
+      const looksLikeOurPayjoin = mismatched && spendsReservedInput;
 
       const updateData: any = {
         txid: data.txid,
@@ -176,6 +203,14 @@ export async function handleAddressCallback(data: any, type: "send" | "receive",
 
       if (type === "receive") {
         const ordinaryPayment = mismatched && !looksLikeOurPayjoin;
+        if (spendsReservedInput && (payjoin.nonPayjoinTs || payjoin.fallbackTs)) {
+          const proposal = proposalAccounting(payjoin as Receive);
+          if (!proposal || paidAmount !== proposal.receiverOutAmount) {
+            logger.error(handleAddressCallback, `cannot restore proposal accounting for receive ${payjoin.id}`);
+            return;
+          }
+          Object.assign(updateData, proposal, { nonPayjoinTs: null, fallbackTs: null });
+        }
         if (ordinaryPayment) {
           updateData.amount = paidAmount;
           if (payjoin.fallbackTs) {
@@ -185,7 +220,7 @@ export async function handleAddressCallback(data: any, type: "send" | "receive",
             updateData.nonPayjoinTs = new Date();
           }
         }
-        if (ordinaryPayment || payjoin.fallbackTs || payjoin.nonPayjoinTs) {
+        if (ordinaryPayment || (!spendsReservedInput && (payjoin.fallbackTs || payjoin.nonPayjoinTs))) {
           updateData.senderInAmount = null;
           updateData.senderOutAmount = null;
           updateData.receiverInAmount = 0n;

@@ -60,6 +60,7 @@ model Receive {
   senderOutAmount     BigInt?       @map("sender_output_amount")
   txInputs            Json?         @map("tx_inputs")
   txOutputs           Json?         @map("tx_outputs")
+  proposalSnapshot    Json?         @map("proposal_snapshot")
   txid                String?
   fee                 BigInt?
   receiverFee         BigInt?       @map("receiver_fee")

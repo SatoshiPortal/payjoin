@@ -838,6 +838,44 @@ export async function reserveCommittedInput(receiveSess: Receive, sessionEvents:
   return null;
 }
 
+async function postedProposalHasConfirmedConflict(session: Receive, config: Config): Promise<boolean> {
+  const fallbackHex = session.fallbackTxHex;
+  if (!fallbackHex) return false;
+
+  const { result: decoded } = await cnClient.decodeRawTransaction({ hex: fallbackHex });
+  const original = decoded?.tx;
+  if (!original?.vin?.length) return false;
+
+  // Only a definite not-found rules out an original payment or an RPC failure.
+  const originalLookup = await cnClient.getTransaction(original.txid);
+  if (originalLookup.error?.code !== -5) return false;
+
+  // An evicted unconfirmed parent can also make the original appear to lack inputs.
+  const parentTxids = [...new Set(original.vin.map(input => input.txid))];
+  const inputParents = await Promise.all(parentTxids.map(txid => cnClient.getTransaction(txid)));
+  if (inputParents.some(parent => (parent.result?.confirmations ?? 0) < 1)) return false;
+
+  const { result: acceptance } = await cnClient.testMempoolAccept({ rawtx: fallbackHex });
+  const verdict = acceptance?.[0];
+  if (verdict?.allowed !== false) return false;
+  if (!/missing-inputs|missingorspent/i.test(verdict['reject-reason'] ?? '')) return false;
+
+  // Core removes our wallet lock if the Payjoin itself spent the reserved coin.
+  // If a prior unlock succeeded but clearing the DB claim failed, the exact
+  // coin reappears in listunspent and cleanup can safely finish on retry.
+  const { result: locks } = await cnClient.listLockUnspent({ wallet: config.RECEIVE_WALLET });
+  if (!locks) return false;
+  const stillLocked = locks.locked_utxos.some(input =>
+    input.txid === session.reservedInputTxid && input.vout === session.reservedInputVout
+  );
+  if (stillLocked) return true;
+
+  const { result: unspent } = await cnClient.listUnspent({ wallet: config.RECEIVE_WALLET });
+  return !!unspent?.utxos.some(input =>
+    input.txid === session.reservedInputTxid && input.vout === session.reservedInputVout
+  );
+}
+
 /**
  * Idempotent release of a terminal session's receiver-input reservation
  * (issue #8). Operates only on the outpoint recorded on this Receive row —
@@ -848,13 +886,15 @@ export async function reserveCommittedInput(receiveSess: Receive, sessionEvents:
  *    (the sender must re-sign its inputs) and the fallback does not spend our
  *    input, so a cancelled/expired/failed session unlocks and releases
  *    immediately;
- *  - proposal posted: hold until confirmedTs. A tx seen only in the mempool
- *    never sets confirmedTs, so it never releases anything. Once confirmed:
+ *  - proposal posted: hold until a confirmed outcome or a confirmed conflict
+ *    makes the proposal impossible. A mempool observation alone cannot release:
  *      - the payjoin itself confirmed: the reserved input is spent and Core
  *        removed its wallet lock when the spending tx arrived — just clear
  *        the reservation, no unlock RPC;
  *      - the conflicting original/fallback confirmed: the input is unspent,
  *        so unlock it and clear;
+ *      - an abandoned fallback has a confirmed sender-input conflict: unlock
+ *        the receiver input and clear the reservation;
  *      - the confirmed tx is neither (an unrelated payment to the same
  *        address): keep the reservation — the posted proposal could still be
  *        broadcast.
@@ -877,11 +917,13 @@ export async function releaseReservedInput(receiveSess: Receive, config: Config)
       const posted = sessionHasPostedProposal(fresh.session);
       if (posted) {
         if (!fresh.confirmedTs) {
-          // Expiry does not invalidate a proposal already fetched by the
-          // sender. Reusing this input before a conflicting transaction
-          // confirms could leave two live proposals spending the same coin.
-          logger.debug(releaseReservedInput, `session ${fresh.id} posted its proposal but has no confirmed outcome — keeping reservation`);
-          return;
+          if (!fresh.fallbackAbandonedTs || !(await postedProposalHasConfirmedConflict(fresh, config))) {
+            // Expiry does not invalidate a proposal already fetched by the
+            // sender. Reusing this input before a conflicting transaction
+            // confirms could leave two live proposals spending the same coin.
+            logger.debug(releaseReservedInput, `session ${fresh.id} posted its proposal but has no confirmed outcome — keeping reservation`);
+            return;
+          }
         } else if (fresh.nonPayjoinTs) {
           // The confirmed tx is not the proposal. It is almost always the
           // sender-broadcast original (which conflicts with the proposal), but
@@ -892,7 +934,7 @@ export async function releaseReservedInput(receiveSess: Receive, config: Config)
             const { result: decodeResult } = await cnClient.decodeRawTransaction({ hex: fresh.fallbackTxHex });
             originalTxid = decodeResult?.tx?.txid;
           }
-          if (!originalTxid || fresh.txid !== originalTxid) {
+          if ((!originalTxid || fresh.txid !== originalTxid) && !(await postedProposalHasConfirmedConflict(fresh, config))) {
             logger.warn(releaseReservedInput,
               `session ${fresh.id}: confirmed tx ${fresh.txid} is neither the payjoin nor the original — keeping reservation`);
             return;
